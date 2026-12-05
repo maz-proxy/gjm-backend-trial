@@ -20,7 +20,7 @@ const STATE_CHANNEL = "stock-opname-state:stock-opname-team";
 const PRESENCE_CHANNEL = "online-users:stock-opname-team";
 const allowedOrigins = new Set(
   [
-    "https://gjm.is-cool.dev",
+    "https://www.gjm.is-cool.dev",
     ...(process.env.LOCAL_BACKEND_ALLOWED_ORIGINS || "https://localhost").split(",")
   ]
     .map((origin) => origin.trim())

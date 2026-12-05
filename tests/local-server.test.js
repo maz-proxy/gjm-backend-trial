@@ -40,13 +40,13 @@ test("local backend authenticates users and uploads/restores completed archives 
   const privateNetworkPreflight = await fetch(`${baseUrl}/api/health`, {
     method: "OPTIONS",
     headers: {
-      Origin: "https://gjm.is-cool.dev",
+      Origin: "https://www.gjm.is-cool.dev",
       "Access-Control-Request-Method": "GET",
       "Access-Control-Request-Private-Network": "true"
     }
   });
   assert.equal(privateNetworkPreflight.status, 204);
-  assert.equal(privateNetworkPreflight.headers.get("access-control-allow-origin"), "https://gjm.is-cool.dev");
+  assert.equal(privateNetworkPreflight.headers.get("access-control-allow-origin"), "https://www.gjm.is-cool.dev");
   assert.equal(privateNetworkPreflight.headers.get("access-control-allow-private-network"), "true");
   const sharedGitHubPagesPreflight = await fetch(`${baseUrl}/api/health`, {
     method: "OPTIONS",
