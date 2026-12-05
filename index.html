@@ -4313,7 +4313,8 @@
     const SHARED_STATE_TABLE = "stock_opname_state";
     const SHARED_STATE_CHANNEL_NAME = "stock-opname-state:stock-opname-team";
     const SHARED_STATE_READ_TIMEOUT_MS = 15000;
-    const SHARED_STATE_FALLBACK_REFRESH_INTERVAL_MS = 5000;
+    const SHARED_STATE_FALLBACK_REFRESH_INTERVAL_MS = 1000;
+    const SHARED_STATE_SAVE_DEBOUNCE_MS = 100;
     const WORKBOOK_ARCHIVE_BUCKET = "stock-opname-workbooks";
     const CHAT_ATTACHMENT_BUCKET = "stock-opname-chat-attachments";
     const CHAT_ATTACHMENT_MAX_SIZE = 50 * 1024 * 1024;
@@ -6007,7 +6008,7 @@
       persistOfflineSyncCache();
       scheduleDashboardSyncIndicatorRefresh();
     }
-    const persist = (delayMs = 700) => {
+    const persist = (delayMs = SHARED_STATE_SAVE_DEBOUNCE_MS) => {
       persistLocalState();
       if (!authSession || !sharedStateReady) return;
       clearTimeout(syncTimer);

@@ -2,7 +2,7 @@
 
 This trial keeps active Stock Opname data, chat, and files on the laptop running the app. Supabase is not used for login or active data. Completed sessions remain local by default; an optional outbox can sync finished archives and workbooks, and the Owner can restore them from Supabase. Cloud sync is disabled by default.
 
-Logged-in staff share the same active workspace and chat through the laptop backend. It streams updates to connected browsers; if the stream is unavailable, clients retry it and refresh shared state every five seconds until it reconnects. Live session and chat traffic does not use Supabase egress.
+Logged-in staff share the same active workspace and chat through the laptop backend. Shared-state writes are debounced by 100 ms, and updates stream to connected browsers. If the stream is unavailable, clients retry it and refresh shared state every second until it reconnects. Live session and chat traffic does not use Supabase egress.
 
 > This is a separate trial project. Do not copy its configuration into the original project, deploy it, or enable cloud sync until the local setup and archive migration have been reviewed. The old Supabase login/admin functions and setup schema have been removed; only the optional completed-archive integration remains.
 
