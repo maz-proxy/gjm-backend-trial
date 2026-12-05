@@ -273,6 +273,10 @@
       this.source = null;
       this.presence = {};
       this.subscribed = false;
+      this.reconnectTimer = null;
+      this.reconnectAttempts = 0;
+      this.statusCallback = null;
+      this.closed = false;
     }
 
     on(type, filter, callback) {
@@ -299,49 +303,83 @@
     }
 
     async subscribe(callback) {
+      this.closed = false;
+      this.statusCallback = callback;
       try {
-        const session = this.client.currentSession();
-        const ticketData = await fetchJson("/api/realtime/ticket", {
-          method: "POST",
-          body: { channel: this.name }
-        }, session?.access_token || "");
-        const url = apiUrl(`/api/realtime/events?ticket=${encodeURIComponent(ticketData.ticket)}`);
-        this.source = new EventSource(url);
-        this.source.addEventListener("ready", () => {
-          this.subscribed = true;
-          callback?.("SUBSCRIBED");
-        });
-        this.source.addEventListener("postgres_changes", (message) => {
-          const payload = JSON.parse(message.data);
-          for (const handler of this.handlers) {
-            if (handler.type !== "postgres_changes") continue;
-            const filter = handler.filter || {};
-            if (filter.table && payload.new?.table && payload.new.table !== filter.table) continue;
-            if (filter.filter && payload.new?.id !== filter.filter.split("eq.")[1]) continue;
-            handler.callback(payload);
-          }
-        });
-        this.source.addEventListener("presence", (message) => {
-          const payload = JSON.parse(message.data);
-          const users = Array.isArray(payload.users) ? payload.users : [];
-          this.presence = Object.fromEntries(users.map((user) => [user.userId || user.username, [user]]));
-          for (const handler of this.handlers) {
-            if (handler.type === "presence" && (!handler.filter?.event || handler.filter.event === payload.event)) {
-              handler.callback();
-            }
-          }
-        });
-        this.source.onerror = () => {
-          if (!this.subscribed) callback?.("CHANNEL_ERROR", new Error("Koneksi realtime lokal gagal."));
-        };
-        return this;
+        await this.connect();
       } catch (error) {
         callback?.("CHANNEL_ERROR", error);
-        return this;
+        this.scheduleReconnect();
       }
+      return this;
+    }
+
+    async connect() {
+      if (this.closed) return;
+      const session = this.client.currentSession();
+      const ticketData = await fetchJson("/api/realtime/ticket", {
+        method: "POST",
+        body: { channel: this.name }
+      }, session?.access_token || "");
+      if (this.closed) return;
+      const source = new EventSource(apiUrl(`/api/realtime/events?ticket=${encodeURIComponent(ticketData.ticket)}`));
+      this.source = source;
+      source.addEventListener("ready", () => {
+        if (this.closed || this.source !== source) return;
+        this.subscribed = true;
+        this.reconnectAttempts = 0;
+        this.statusCallback?.("SUBSCRIBED");
+      });
+      source.addEventListener("postgres_changes", (message) => {
+        if (this.closed || this.source !== source) return;
+        const payload = JSON.parse(message.data);
+        for (const handler of this.handlers) {
+          if (handler.type !== "postgres_changes") continue;
+          const filter = handler.filter || {};
+          if (filter.table && payload.new?.table && payload.new.table !== filter.table) continue;
+          if (filter.filter && payload.new?.id !== filter.filter.split("eq.")[1]) continue;
+          handler.callback(payload);
+        }
+      });
+      source.addEventListener("presence", (message) => {
+        if (this.closed || this.source !== source) return;
+        const payload = JSON.parse(message.data);
+        const users = Array.isArray(payload.users) ? payload.users : [];
+        this.presence = Object.fromEntries(users.map((user) => [user.userId || user.username, [user]]));
+        for (const handler of this.handlers) {
+          if (handler.type === "presence" && (!handler.filter?.event || handler.filter.event === payload.event)) {
+            handler.callback();
+          }
+        }
+      });
+      source.onerror = () => {
+        if (this.closed || this.source !== source) return;
+        source.close();
+        this.source = null;
+        this.subscribed = false;
+        this.statusCallback?.("CHANNEL_ERROR", new Error("Koneksi realtime lokal gagal."));
+        this.scheduleReconnect();
+      };
+    }
+
+    scheduleReconnect() {
+      if (this.closed || this.reconnectTimer) return;
+      const delay = Math.min(10_000, 1000 * (2 ** Math.min(this.reconnectAttempts, 4)));
+      this.reconnectAttempts += 1;
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect().catch((error) => {
+          this.statusCallback?.("CHANNEL_ERROR", error);
+          this.scheduleReconnect();
+        });
+      }, delay);
     }
 
     async unsubscribe() {
+      this.closed = true;
+      this.statusCallback = null;
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
       this.source?.close();
       this.source = null;
       this.subscribed = false;

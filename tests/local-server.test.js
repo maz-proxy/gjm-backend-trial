@@ -21,7 +21,9 @@ test("local backend authenticates users and uploads/restores completed archives 
   );
   const owner = createUser("indra", "owner-pass-123", "owner", false);
   const server = startServer({ host: "127.0.0.1", port: 0 });
+  const realtimeReaders = [];
   t.after(async () => {
+    await Promise.all(realtimeReaders.map((reader) => reader.cancel().catch(() => {})));
     if (server.listening) {
       server.close();
       await once(server, "close");
@@ -69,6 +71,49 @@ test("local backend authenticates users and uploads/restores completed archives 
     });
     const data = await response.json();
     return { response, data };
+  }
+
+  async function readSseEvent(stream, eventName, timeoutMs = 2000) {
+    const marker = `event: ${eventName}\n`;
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const eventStart = stream.buffer.indexOf(marker);
+      if (eventStart >= 0) {
+        const eventEnd = stream.buffer.indexOf("\n\n", eventStart);
+        if (eventEnd >= 0) {
+          const event = stream.buffer.slice(eventStart, eventEnd);
+          stream.buffer = stream.buffer.slice(eventEnd + 2);
+          return event;
+        }
+      }
+
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`Timed out waiting for SSE event ${eventName}.`);
+      let timeoutId;
+      const result = await Promise.race([
+        stream.reader.read(),
+        new Promise((resolve, reject) => {
+          timeoutId = setTimeout(() => reject(new Error(`Timed out waiting for SSE event ${eventName}.`)), remaining);
+        })
+      ]).finally(() => clearTimeout(timeoutId));
+      if (result.done) throw new Error("Realtime stream closed before the expected event.");
+      stream.buffer += stream.decoder.decode(result.value, { stream: true });
+    }
+  }
+
+  async function openRealtimeStream(token) {
+    const { response: ticketResponse, data: ticketData } = await request("/api/realtime/ticket", {
+      method: "POST",
+      token,
+      body: { channel: "stock-opname-state:stock-opname-team" }
+    });
+    assert.equal(ticketResponse.status, 200);
+    const response = await fetch(`${baseUrl}/api/realtime/events?ticket=${encodeURIComponent(ticketData.ticket)}`);
+    assert.equal(response.status, 200);
+    const stream = { reader: response.body.getReader(), buffer: "", decoder: new TextDecoder() };
+    realtimeReaders.push(stream.reader);
+    await readSseEvent(stream, "ready");
+    return stream;
   }
 
   const { data: login } = await request("/api/functions/login-with-username", {
@@ -143,6 +188,10 @@ test("local backend authenticates users and uploads/restores completed archives 
   assert.equal(inserted.status, 200);
 
   const staffToken = changedPassword.access_token;
+  const realtimeStreams = [
+    await openRealtimeStream(ownerToken),
+    await openRealtimeStream(staffToken)
+  ];
   const picUpdate = structuredClone(initialState);
   picUpdate.workspaces[0].data.products[0].count = 1;
   const { response: picSaved } = await request("/api/table", {
@@ -159,6 +208,13 @@ test("local backend authenticates users and uploads/restores completed archives 
     }
   });
   assert.equal(picSaved.status, 200);
+  for (const stream of realtimeStreams) {
+    const event = await readSseEvent(stream, "postgres_changes");
+    const dataLine = event.split("\n").find((line) => line.startsWith("data: "));
+    const payload = JSON.parse(dataLine.slice("data: ".length));
+    assert.equal(payload.new.version, 2);
+    assert.equal(payload.new.data.workspaces[0].data.products[0].count, 1);
+  }
 
   const unauthorizedResourceEdit = structuredClone(picUpdate);
   unauthorizedResourceEdit.resources.brands.push("No access");

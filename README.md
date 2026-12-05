@@ -2,6 +2,8 @@
 
 This trial keeps active Stock Opname data, chat, and files on the laptop running the app. Supabase is not used for login or active data. Completed sessions remain local by default; an optional outbox can sync finished archives and workbooks, and the Owner can restore them from Supabase. Cloud sync is disabled by default.
 
+Logged-in staff share the same active workspace and chat through the laptop backend. It streams updates to connected browsers; if the stream is unavailable, clients retry it and refresh shared state every five seconds until it reconnects. Live session and chat traffic does not use Supabase egress.
+
 > This is a separate trial project. Do not copy its configuration into the original project, deploy it, or enable cloud sync until the local setup and archive migration have been reviewed. The old Supabase login/admin functions and setup schema have been removed; only the optional completed-archive integration remains.
 
 ## Requirements
@@ -48,7 +50,13 @@ The server can serve laptops and phones on the same trusted Wi-Fi using HTTPS. D
 
    The rule allows TCP port 8080 only from the local subnet on the Private profile.
 
-4. Transfer `local-backend-certs\stock-opname-local-root.cer` to each phone over a trusted method and install it as a **CA certificate** in the phone's certificate settings. This is a private local certificate authority; do not install it on devices you do not control.
+4. Transfer only `local-backend-certs\stock-opname-local-root.cer` to each staff device over a trusted method. Never transfer the server `.pfx` file or its passphrase. Install the `.cer` as a trusted root/CA certificate on each device:
+   - **Android:** Open **Settings → Security & privacy → More security settings → Encryption & credentials → Install a certificate → CA certificate**. Names vary by Android version and manufacturer. Complete the confirmation, then restart Chrome.
+   - **iPhone/iPad:** Open the `.cer` profile and install it from **Settings → Profile Downloaded** or **General → VPN & Device Management**. Then enable it under **Settings → General → About → Certificate Trust Settings → Enable Full Trust for Root Certificates**.
+   - **Windows:** Run `certmgr.msc`, import the `.cer` under **Current User → Trusted Root Certification Authorities → Certificates**, then restart Chrome or Edge.
+   - **macOS:** Import the `.cer` into **Keychain Access**. Open the certificate, expand **Trust**, and set **When using this certificate** to **Always Trust**; restart Safari or Chrome.
+
+   This is a private local certificate authority. Install it only on devices you control. If the certificate or server IP changes, rerun the setup and install the new root certificate on every staff device.
 5. If `data\` does not exist yet, create the Owner once with `npm.cmd run setup:owner`; save the printed temporary password securely. Then start the server with `npm.cmd run start:local`.
 6. On another device connected to the same Wi-Fi, open `https://[laptop-ip]:8080` (for example `https://192.168.1.25:8080`). The Android debug APK can use the same URL in **Alamat server laptop**; its network policy trusts user-installed CA certificates only for this IP. Rebuild the APK after running the certificate setup.
 
