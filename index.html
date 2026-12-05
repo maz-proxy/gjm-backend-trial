@@ -3032,10 +3032,10 @@
         <button class="auth-submit" id="login-submit" type="submit">Masuk</button>
       </form>
       <div class="auth-field" id="backend-server-settings" hidden>
-        <label for="backend-server-url">Alamat server laptop (Android)</label>
+        <label for="backend-server-url">Alamat server laptop</label>
         <input class="auth-input" id="backend-server-url" type="url" autocomplete="url" placeholder="https://alamat-server-laptop">
         <button class="button button-secondary" id="backend-server-save" type="button">Simpan alamat server</button>
-        <small>Gunakan HTTPS untuk akses dari perangkat lain. Server harus menyala saat dipakai.</small>
+        <small>Masukkan alamat HTTPS laptop, misalnya https://192.168.30.207:8080. Laptop harus menyala dan perangkat berada di jaringan yang sama.</small>
       </div>
       <form class="auth-form" id="password-setup-form" hidden>
         <div class="auth-field"><label for="new-password">Password baru</label><input class="auth-input" id="new-password" name="password" type="password" autocomplete="new-password" minlength="8" required placeholder="Minimal 8 karakter"></div>
@@ -3211,7 +3211,7 @@
     <div class="dialog-actions"><button class="camera-scan-flash" id="camera-scan-flash" type="button" aria-label="Nyalakan flash" aria-pressed="false" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 2 5.5 13h5L10 22l8.5-12h-5L15 2z"/></svg><span id="camera-scan-flash-label">Flash</span></button><button class="button button-secondary" id="camera-scan-cancel" type="button">Batal</button></div>
   </dialog>
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-  <script src="/local-backend-client.js"></script>
+  <script src="./local-backend-client.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@zxing/browser@0.1.5/umd/zxing-browser.min.js"></script>
   <script>
     const LEGACY_STORAGE_KEY = "ruangstok-sn-v2";
@@ -4172,10 +4172,14 @@
       "admin-users": "Account Manager"
     });
     const PAGE_NAME_IDS = new Map(Object.entries(PAGE_URL_NAMES).map(([id, name]) => [name.toLowerCase(), id]));
-    const LOGIN_PATH = "/";
+    const APP_BASE_PATH = location.pathname.endsWith("/")
+      ? location.pathname
+      : location.pathname.slice(0, location.pathname.lastIndexOf("/") + 1) || "/";
+    const LOGIN_PATH = APP_BASE_PATH;
     const isLoginPath = () => {
       const pathname = location.pathname.replace(/\/+$/, "") || "/";
-      return pathname.toLowerCase() === LOGIN_PATH || pathname.toLowerCase() === "/login";
+      return pathname.toLowerCase() === LOGIN_PATH.replace(/\/+$/, "").toLowerCase()
+        || pathname.toLowerCase() === "/login";
     };
     const setLoginUrl = () => {
       if (!isLoginPath() || location.pathname !== LOGIN_PATH || location.search || location.hash) {
@@ -4350,7 +4354,7 @@
     const supabaseClient = backendClient;
     const backendServerSettings = document.getElementById("backend-server-settings");
     const backendServerUrl = document.getElementById("backend-server-url");
-    if (window.Capacitor?.isNativePlatform?.() && backendServerSettings && backendServerUrl) {
+    if (backendServerSettings && backendServerUrl) {
       backendServerSettings.hidden = false;
       backendServerUrl.value = window.stockOpnameBackend.getServerUrl();
       document.getElementById("backend-server-save")?.addEventListener("click", async () => {
@@ -4784,6 +4788,12 @@
     let adminStorageUsage = null;
     let adminStorageError = "";
     let adminStorageLoading = false;
+    let cloudArchives = [];
+    let cloudArchivesEnabled = false;
+    let cloudArchivesLoaded = false;
+    let cloudArchivesLoading = false;
+    let cloudArchivesError = "";
+    let cloudArchiveImportingId = "";
     let sharedStateReady = false;
     let sharedStateChannel = null;
     let sharedStateRealtimeConnected = false;
@@ -10632,6 +10642,7 @@
           </div>
           <span class="category-chip">${completed.length} sesi selesai</span>
         </section>
+        ${renderCloudArchivePanel()}
         ${canDeleteCompletedSession() ? `
         <section class="table-section archive-transfer-panel">
           <div class="table-toolbar">
@@ -10679,6 +10690,97 @@
             </table>
           </div>
         </section>`;
+    }
+
+    function renderCloudArchivePanel() {
+      const importedIds = new Set(state.sessions.map((session) => session.id));
+      const content = cloudArchivesLoading
+        ? `<tr><td class="empty-row" colspan="4">Memuat daftar arsip Supabase...</td></tr>`
+        : cloudArchivesError
+          ? `<tr><td class="empty-row" colspan="4">${escapeHtml(cloudArchivesError)}</td></tr>`
+          : !cloudArchivesEnabled
+            ? `<tr><td class="empty-row" colspan="4">Sinkronisasi arsip Supabase belum diaktifkan pada server laptop.</td></tr>`
+            : cloudArchives.length
+              ? cloudArchives.map((archive) => {
+                const imported = importedIds.has(archive.id);
+                const date = formatDate(archive.finishedAt, { day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit" });
+                return `<tr>
+                  <td>${escapeHtml(archive.workspaceName || "Sesi opname")}</td>
+                  <td>${escapeHtml(date)}</td>
+                  <td><span class="row-status ${imported ? "match" : "pending"}">${imported ? "Sudah di server ini" : "Arsip cloud"}</span></td>
+                  <td>${imported
+                    ? `<button class="button button-secondary" type="button" data-open-completed-session="${escapeHtml(archive.id)}">Buka sesi</button>`
+                    : isSuperAdmin()
+                      ? `<button class="button button-primary" type="button" data-restore-cloud-archive="${escapeHtml(archive.id)}"${cloudArchiveImportingId === archive.id ? " disabled" : ""}>${cloudArchiveImportingId === archive.id ? "Mengimpor..." : "Impor & buka"}</button>`
+                      : `<span class="product-sku">Impor hanya oleh Owner</span>`}</td>
+                </tr>`;
+              }).join("")
+              : `<tr><td class="empty-row" colspan="4">Belum ada arsip di Supabase.</td></tr>`;
+      return `<section class="table-section">
+        <div class="table-toolbar">
+          <div>
+            <div class="table-title">Arsip Supabase</div>
+            <div class="archive-transfer-note">Arsip yang selesai diunggah server laptop. Untuk membuka di server ini, Owner mengimpor arsip beserta file workbook.</div>
+          </div>
+          <button class="button button-secondary" id="cloud-archives-refresh" type="button"${cloudArchivesLoading ? " disabled" : ""}>Muat ulang</button>
+        </div>
+        <div class="table-scroll"><table class="completed-sessions-table">
+          <thead><tr><th>Nama sesi</th><th>Tanggal selesai</th><th>Status lokal</th><th>Aksi</th></tr></thead>
+          <tbody>${content}</tbody>
+        </table></div>
+      </section>`;
+    }
+
+    async function loadCloudArchives() {
+      if (cloudArchivesLoading) return;
+      cloudArchivesLoading = true;
+      cloudArchivesError = "";
+      render();
+      try {
+        const { data, error } = await supabaseClient.functions.invoke("stock-opname-archives", { body: { action: "list" } });
+        if (error) throw error;
+        cloudArchivesEnabled = Boolean(data?.enabled);
+        cloudArchives = Array.isArray(data?.archives) ? data.archives : [];
+        cloudArchivesLoaded = true;
+      } catch (error) {
+        cloudArchivesError = error.message || "Daftar arsip Supabase tidak dapat dimuat.";
+        cloudArchivesLoaded = true;
+      } finally {
+        cloudArchivesLoading = false;
+        if (currentPage === "completed-sessions") render();
+      }
+    }
+
+    async function restoreCloudArchive(archiveId) {
+      if (!isSuperAdmin()) {
+        notify("Impor arsip Supabase hanya dapat dilakukan oleh Owner.");
+        return;
+      }
+      const archive = cloudArchives.find((item) => item.id === archiveId);
+      if (!archive || cloudArchiveImportingId) return;
+      const confirmed = await showConfirmDialog(
+        `${archive.workspaceName || "Sesi opname"}\n\nArsip dan file workbook akan disalin ke server laptop ini. Data lokal lainnya tidak akan dihapus.`,
+        { title: "Impor arsip Supabase?", subtitle: "Setelah impor, arsip dapat dibuka dan dipulihkan dari Session SO.", confirmLabel: "Impor & buka" }
+      );
+      if (!confirmed) return;
+      cloudArchiveImportingId = archiveId;
+      render();
+      try {
+        const { data, error } = await supabaseClient.functions.invoke("stock-opname-archives", {
+          body: { action: "restore", id: archiveId }
+        });
+        if (error) throw error;
+        if (!data?.restored) throw new Error("Server tidak mengonfirmasi impor arsip.");
+        const nextUrl = new URL(location.href);
+        nextUrl.searchParams.set("page", PAGE_URL_NAMES["completed-sessions"]);
+        nextUrl.searchParams.set("openArchive", archiveId);
+        location.assign(nextUrl.toString());
+      } catch (error) {
+        cloudArchiveImportingId = "";
+        cloudArchivesError = error.message || "Arsip Supabase tidak dapat diimpor.";
+        render();
+        notify(cloudArchivesError);
+      }
     }
 
     function renderCompletedSessionView() {
@@ -12741,6 +12843,15 @@
     }
 
     function render() {
+      const requestedCloudArchive = new URLSearchParams(location.search).get("openArchive");
+      if (currentPage === "completed-sessions" && requestedCloudArchive
+        && state.sessions.some((session) => session.id === requestedCloudArchive && session.snapshot)) {
+        selectedCompletedSessionId = requestedCloudArchive;
+        currentPage = "completed-session-detail";
+        const cleanedUrl = new URL(location.href);
+        cleanedUrl.searchParams.delete("openArchive");
+        history.replaceState(history.state, "", `${cleanedUrl.pathname}${cleanedUrl.search}${cleanedUrl.hash}`);
+      }
       if ((currentPage === "admin-users" && !isSuperAdmin())
         || (currentPage === "data-resources" && !canManageDataResources())) currentPage = "opname";
       if (currentPage === "recorded-archive"
@@ -12761,7 +12872,7 @@
         if (RESTORABLE_PAGES.has(currentPage) || currentPage === "recorded-archive") {
           const nextUrl = new URL(location.href);
           if (isLoginPath()) {
-            nextUrl.pathname = "/";
+            nextUrl.pathname = LOGIN_PATH;
             nextUrl.search = "";
             nextUrl.hash = "";
           }
@@ -12812,6 +12923,7 @@
       bindPageEvents(Boolean(retainedChatWidget && renderedChatWidget));
       translateDocument(document.body);
       if (currentPage === "about-info") void refreshAndroidDownloadLink();
+      if (currentPage === "completed-sessions" && !cloudArchivesLoaded && !cloudArchivesLoading) void loadCloudArchives();
       if (currentPage === "history" && authSession && auditHistoryLoadedUserId !== authSession.user.id && !auditHistoryLoading) {
         auditHistoryLoadedUserId = authSession.user.id;
         auditHistoryFilters = { search: "", actor: "", workspace: "", type: "", from: "", to: "" };
@@ -14113,6 +14225,14 @@
         currentPage = "completed-sessions";
         render();
       });
+      document.getElementById("cloud-archives-refresh")?.addEventListener("click", () => {
+        cloudArchivesLoaded = false;
+        cloudArchivesError = "";
+        void loadCloudArchives();
+      });
+      document.querySelectorAll("[data-restore-cloud-archive]").forEach((button) => button.addEventListener("click", () => {
+        void restoreCloudArchive(button.dataset.restoreCloudArchive);
+      }));
       document.querySelectorAll("[data-export-session]").forEach((button) => button.addEventListener("click", () => exportCompletedSession(button.dataset.exportSession)));
       document.querySelectorAll("[data-print-session]").forEach((button) => button.addEventListener("click", () => printArchivedSession(button)));
       document.querySelectorAll("[data-download-workbook]").forEach((button) => button.addEventListener("click", () => downloadArchivedWorkbook(button.dataset.downloadSession, button.dataset.downloadWorkbook)));

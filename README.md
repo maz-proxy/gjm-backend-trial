@@ -1,6 +1,6 @@
 # Stock Opname — local backend trial
 
-This trial keeps active Stock Opname data and files on the laptop running the app. Supabase is not used for login, active data, chat, or files. Completed sessions are also kept locally; an optional archive-only Supabase outbox exists but is disabled by default.
+This trial keeps active Stock Opname data, chat, and files on the laptop running the app. Supabase is not used for login or active data. Completed sessions remain local by default; an optional outbox can sync finished archives and workbooks, and the Owner can restore them from Supabase. Cloud sync is disabled by default.
 
 > This is a separate trial project. Do not copy its configuration into the original project, deploy it, or enable cloud sync until the local setup and archive migration have been reviewed. The old Supabase login/admin functions and setup schema have been removed; only the optional completed-archive integration remains.
 
@@ -70,7 +70,7 @@ The sync code requires all of the following to be configured explicitly in the s
 - `SUPABASE_ARCHIVE_URL` set to the intended Supabase project URL
 - `SUPABASE_ARCHIVE_SERVICE_ROLE_KEY` set to that project's service-role key
 
-The server only uploads completed-session archive payloads from its local outbox. The key must remain server-side, must never be placed in browser code or committed, and the matching archive table migration must be reviewed and applied to the intended project first. Treat each uploaded archive as sensitive operational data.
+The server uploads completed-session payloads and their source workbooks from its local outbox. The private Supabase bucket and archive table are provisioned by `supabase\migrations\20261204000100_stock_opname_archives.sql`; review that migration and apply it manually to the intended Supabase project before enabling sync. The Owner can list cloud archives in **Session SO** and import one to the local server, including its workbooks, before opening or restoring it. The service-role key remains server-side and must never be placed in browser code or committed. Treat archived stock data as sensitive operational data.
 
 ## Tests
 
@@ -78,7 +78,7 @@ The server only uploads completed-session archive payloads from its local outbox
 npm.cmd run test:local
 ```
 
-The test uses a temporary SQLite directory and a loopback-only ephemeral port. Archive sync is explicitly disabled during the test.
+The test uses a temporary SQLite directory and a loopback-only ephemeral port. Archive sync does not contact a live Supabase project.
 
 ## Android
 
@@ -86,4 +86,6 @@ Build the Android debug APK with `npm.cmd run android:apk` after local LAN HTTPS
 
 ## Publishing
 
-This trial is not a static GitHub Pages app. Its frontend requires the local API, so publishing `index.html` alone would create a non-working deployment. The GitHub Pages deployment workflow has been removed. No repository push or deployment is part of this setup.
+This repo includes a workflow to publish the frontend as a static GitHub Pages site; authentication and data still use the HTTPS local backend. The browser login page has an **Alamat server laptop** setting. Set it to the laptop's HTTPS address on every device. The selected dedicated domain is `gjm.is-cool.dev`; its exact HTTPS origin is allowlisted by the laptop backend. Point its DNS CNAME to `maz-proxy.github.io`, configure it as the custom domain in GitHub Pages settings, and wait for GitHub's HTTPS certificate before using the site. The `CNAME` file is copied into the Pages artifact. Do not allow `https://maz-proxy.github.io`: all Pages projects under that account share the same origin, so a separate page could otherwise access app data in the browser. The laptop must be running and reachable on the same trusted Wi-Fi; browsers must trust the local certificate authority and may ask permission to access devices on the local network. GitHub Pages provides the frontend only; it does not host or wake the laptop backend.
+
+The Pages workflow publishes only the prepared `www\` frontend. It does not publish the backend, `.env`, local database, or certificates. Configure GitHub Pages to use GitHub Actions in the repository settings.

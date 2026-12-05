@@ -19,8 +19,10 @@ const SESSION_ROW_ID = "stock-opname-team";
 const STATE_CHANNEL = "stock-opname-state:stock-opname-team";
 const PRESENCE_CHANNEL = "online-users:stock-opname-team";
 const allowedOrigins = new Set(
-  (process.env.LOCAL_BACKEND_ALLOWED_ORIGINS || "https://localhost")
-    .split(",")
+  [
+    "https://gjm.is-cool.dev",
+    ...(process.env.LOCAL_BACKEND_ALLOWED_ORIGINS || "https://localhost").split(",")
+  ]
     .map((origin) => origin.trim())
     .filter(Boolean)
 );
@@ -165,6 +167,9 @@ function applyCors(request, response) {
   response.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
   response.setHeader("Access-Control-Allow-Headers", "authorization, content-type, x-storage-bucket, x-storage-path, x-storage-upsert");
   response.setHeader("Access-Control-Max-Age", "600");
+  if (request.headers["access-control-request-private-network"] === "true") {
+    response.setHeader("Access-Control-Allow-Private-Network", "true");
+  }
   return true;
 }
 
@@ -859,6 +864,10 @@ async function handleFunction(request, response, functionName) {
     return;
   }
   const auth = requireUser(request);
+  if (functionName === "stock-opname-archives") {
+    await handleCloudArchives(request, response, input, auth.user);
+    return;
+  }
   if (functionName === "admin-users") {
     requireOwner(auth.user);
     const action = String(input.action || "");
@@ -962,6 +971,266 @@ function safeFilePath(bucket, objectPath) {
   const target = path.resolve(FILES_DIR, bucket, ...parts);
   if (!target.startsWith(`${FILES_DIR}${path.sep}`)) throw new ApiError(400, "Lokasi file tidak valid.");
   return target;
+}
+
+function getArchiveSyncConfiguration() {
+  if (process.env.ENABLE_SUPABASE_ARCHIVE_SYNC !== "true") {
+    throw new ApiError(503, "Sinkronisasi arsip Supabase belum diaktifkan pada server laptop.");
+  }
+  const endpoint = String(process.env.SUPABASE_ARCHIVE_URL || "").replace(/\/+$/, "");
+  const serviceKey = process.env.SUPABASE_ARCHIVE_SERVICE_ROLE_KEY || "";
+  let parsed;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    throw new ApiError(503, "Konfigurasi Supabase arsip pada server laptop belum lengkap.");
+  }
+  if (!serviceKey || (parsed.protocol !== "https:" && parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1")
+    || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+    throw new ApiError(503, "Konfigurasi Supabase arsip pada server laptop tidak valid.");
+  }
+  return { endpoint: parsed.origin, serviceKey };
+}
+
+async function requestSupabaseArchive(config, pathname, options = {}) {
+  let response;
+  try {
+    response = await fetch(`${config.endpoint}${pathname}`, {
+      ...options,
+      headers: {
+        apikey: config.serviceKey,
+        Authorization: `Bearer ${config.serviceKey}`,
+        ...(options.headers || {})
+      },
+      signal: options.signal || AbortSignal.timeout(20_000)
+    });
+  } catch (error) {
+    throw new ApiError(502, `Supabase arsip tidak dapat dihubungi: ${String(error.message || "koneksi gagal").slice(0, 180)}`);
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new ApiError(502, `Permintaan Supabase arsip gagal (HTTP ${response.status}).`);
+  }
+  return response;
+}
+
+function archiveIdFromInput(input) {
+  const id = typeof input.id === "string" ? input.id.trim() : "";
+  if (!id || id.length > 200) throw new ApiError(400, "ID arsip tidak valid.");
+  return id;
+}
+
+async function readLimitedResponse(response, maxBytes) {
+  const contentLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await response.body?.cancel();
+    throw new ApiError(413, "File workbook arsip melebihi batas ukuran.");
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const body = Buffer.from(await response.arrayBuffer());
+    if (body.length > maxBytes) throw new ApiError(413, "File workbook arsip melebihi batas ukuran.");
+    return body;
+  }
+  const chunks = [];
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new ApiError(413, "File workbook arsip melebihi batas ukuran.");
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, size);
+}
+
+async function fetchCloudArchive(config, id) {
+  const query = new URLSearchParams({
+    select: "id,workspace_name,finished_at,payload",
+    id: `eq.${id}`,
+    limit: "1"
+  });
+  const response = await requestSupabaseArchive(config, `/rest/v1/stock_opname_archives?${query}`);
+  const rows = await response.json();
+  if (!Array.isArray(rows) || !rows.length) throw new ApiError(404, "Arsip Supabase tidak ditemukan.");
+  const row = rows[0];
+  if (row.id !== id || !row.payload || typeof row.payload !== "object" || Array.isArray(row.payload)) {
+    throw new ApiError(502, "Data arsip Supabase tidak valid.");
+  }
+  return row;
+}
+
+function validateCloudArchiveSession(row) {
+  const session = row.payload;
+  if (session.id !== row.id || session.status !== "completed"
+    || typeof session.finishedAt !== "string" || !Number.isFinite(Date.parse(session.finishedAt))
+    || !Number.isFinite(Date.parse(row.finished_at)) || Date.parse(row.finished_at) !== Date.parse(session.finishedAt)
+    || !session.snapshot || typeof session.snapshot !== "object" || Array.isArray(session.snapshot)
+    || session.snapshot.activeSession?.id !== session.id
+    || session.snapshot.activeSession?.status !== "completed"
+    || !Array.isArray(session.workbooks || []) || session.workbooks.length > 100) {
+    throw new ApiError(502, "Arsip Supabase tidak memiliki snapshot sesi selesai yang valid.");
+  }
+  const workbookPaths = new Set();
+  for (const workbook of session.workbooks || []) {
+    if (!workbook || typeof workbook.storagePath !== "string" || typeof workbook.name !== "string"
+      || (workbook.size !== undefined && (!Number.isSafeInteger(workbook.size) || workbook.size < 0 || workbook.size > MAX_FILE_BYTES))
+      || workbookPaths.has(workbook.storagePath)) {
+      throw new ApiError(502, "Metadata file pada arsip Supabase tidak valid.");
+    }
+    try {
+      safeFilePath("stock-opname-workbooks", workbook.storagePath);
+    } catch {
+      throw new ApiError(502, "Lokasi file pada arsip Supabase tidak valid.");
+    }
+    workbookPaths.add(workbook.storagePath);
+  }
+  return session;
+}
+
+function supabaseStorageObjectPath(bucket, objectPath) {
+  const encoded = String(objectPath).split("/").map((part) => encodeURIComponent(part)).join("/");
+  return `/storage/v1/object/${bucket}/${encoded}`;
+}
+
+async function downloadCloudWorkbooks(config, session, userId) {
+  const downloaded = [];
+  for (const workbook of session.workbooks || []) {
+    const target = safeFilePath("stock-opname-workbooks", workbook.storagePath);
+    const existing = db.prepare("SELECT size FROM stored_files WHERE bucket = ? AND object_path = ?")
+      .get("stock-opname-workbooks", workbook.storagePath);
+    if (existing && fs.existsSync(target)) {
+      const actualSize = fs.statSync(target).size;
+      if (existing.size === actualSize
+        && (!Number.isSafeInteger(workbook.size) || existing.size === workbook.size)) continue;
+    }
+    if (fs.existsSync(target)) {
+      throw new ApiError(409, "Lokasi workbook sudah digunakan file lokal yang tidak cocok. Data lokal tidak diubah.");
+    }
+    const response = await requestSupabaseArchive(
+      config,
+      supabaseStorageObjectPath("stock-opname-archives", workbook.storagePath)
+    );
+    const contents = await readLimitedResponse(response, MAX_FILE_BYTES);
+    if (Number.isSafeInteger(workbook.size) && contents.length !== workbook.size) {
+      throw new ApiError(502, "Ukuran workbook arsip tidak cocok dengan metadata.");
+    }
+    downloaded.push({
+      bucket: "stock-opname-workbooks",
+      objectPath: workbook.storagePath,
+      target,
+      contentType: String(response.headers.get("content-type") || workbook.contentType || "application/octet-stream").slice(0, 200),
+      size: contents.length,
+      userId,
+      contents
+    });
+  }
+  return downloaded;
+}
+
+async function handleCloudArchives(request, response, input, user) {
+  const action = String(input.action || "");
+  if (action === "list") {
+    if (process.env.ENABLE_SUPABASE_ARCHIVE_SYNC !== "true") {
+      sendJson(response, 200, { enabled: false, archives: [] });
+      return;
+    }
+    const config = getArchiveSyncConfiguration();
+    const query = new URLSearchParams({
+      select: "id,workspace_name,finished_at",
+      order: "finished_at.desc",
+      limit: "500"
+    });
+    const result = await requestSupabaseArchive(config, `/rest/v1/stock_opname_archives?${query}`);
+    const rows = await result.json();
+    if (!Array.isArray(rows)) throw new ApiError(502, "Daftar arsip Supabase tidak valid.");
+    sendJson(response, 200, {
+      enabled: true,
+      archives: rows.map((row) => ({
+        id: String(row.id || ""),
+        workspaceName: String(row.workspace_name || ""),
+        finishedAt: String(row.finished_at || "")
+      })).filter((archive) => archive.id && archive.id.length <= 200 && Number.isFinite(Date.parse(archive.finishedAt)))
+    });
+    return;
+  }
+  if (action !== "restore") throw new ApiError(400, "Aksi arsip Supabase tidak dikenal.");
+  requireOwner(user);
+  const id = archiveIdFromInput(input);
+  const config = getArchiveSyncConfiguration();
+  const row = await fetchCloudArchive(config, id);
+  const session = validateCloudArchiveSession(row);
+  const stateRow = db.prepare("SELECT data, version FROM app_state WHERE id = ?").get(SESSION_ROW_ID);
+  if (!stateRow) throw new ApiError(409, "Data lokal belum siap. Masuk kembali setelah inisialisasi server selesai.");
+  const currentState = JSON.parse(stateRow.data);
+  const existingSession = (Array.isArray(currentState.sessions) ? currentState.sessions : []).find((item) => item.id === id);
+  const localArchive = db.prepare("SELECT payload FROM local_archives WHERE id = ?").get(id);
+  if ((existingSession && !isDeepStrictEqual(existingSession, session))
+    || (localArchive && !isDeepStrictEqual(JSON.parse(localArchive.payload), session))) {
+    throw new ApiError(409, "Arsip dengan ID yang sama sudah ada tetapi isinya berbeda. Data lokal tidak diubah.");
+  }
+  const files = await downloadCloudWorkbooks(config, session, user.id);
+  const now = isoNow();
+  const nextState = currentState;
+  if (!existingSession) {
+    if (!Array.isArray(nextState.sessions)) nextState.sessions = [];
+    nextState.sessions.push(session);
+  }
+  const nextVersion = Number(stateRow.version) + (existingSession ? 0 : 1);
+  const createdFiles = [];
+  try {
+    for (const file of files) {
+      fs.mkdirSync(path.dirname(file.target), { recursive: true });
+      createdFiles.push(file.target);
+      fs.writeFileSync(file.target, file.contents);
+    }
+    db.prepare("BEGIN IMMEDIATE").run();
+    try {
+      if (!existingSession) {
+        const result = db.prepare(`
+          UPDATE app_state SET data = ?, version = ?, updated_at = ?, updated_by = ?
+          WHERE id = ? AND version = ?
+        `).run(JSON.stringify(nextState), nextVersion, now, user.id, SESSION_ROW_ID, stateRow.version);
+        if (Number(result.changes) !== 1) throw new ApiError(409, "Data lokal berubah selama pemulihan. Muat ulang lalu coba lagi.");
+      }
+      for (const file of files) {
+        db.prepare(`
+          INSERT INTO stored_files (bucket, object_path, content_type, size, created_by, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(bucket, object_path) DO UPDATE SET
+            content_type = excluded.content_type, size = excluded.size, created_by = excluded.created_by, updated_at = excluded.updated_at
+        `).run(file.bucket, file.objectPath, file.contentType, file.size, file.userId, now);
+      }
+      captureCompletedArchives(nextState);
+      db.prepare(`
+        UPDATE archive_outbox SET status = 'synced', last_error = NULL, updated_at = ?
+        WHERE archive_id = ?
+      `).run(now, id);
+      db.prepare("COMMIT").run();
+    } catch (error) {
+      db.prepare("ROLLBACK").run();
+      throw error;
+    }
+  } catch (error) {
+    for (const filePath of createdFiles) {
+      try {
+        fs.unlinkSync(filePath);
+      } catch (cleanupError) {
+        if (cleanupError.code !== "ENOENT") console.error("Temporary restored workbook cleanup failed:", cleanupError);
+      }
+    }
+    throw error;
+  }
+  if (!existingSession) {
+    emit(STATE_CHANNEL, {
+      type: "postgres_changes",
+      payload: { new: { id: SESSION_ROW_ID, data: nextState, version: nextVersion, updated_at: now, updated_by: user.id } }
+    });
+  }
+  sendJson(response, 200, { restored: true, alreadyPresent: Boolean(existingSession), sessionId: id });
 }
 
 async function handleStorage(request, response, url) {
@@ -1194,18 +1463,11 @@ function broadcastPresence(event, channel) {
 
 async function publishPendingArchives() {
   if (process.env.ENABLE_SUPABASE_ARCHIVE_SYNC !== "true") return;
-  const endpoint = String(process.env.SUPABASE_ARCHIVE_URL || "").replace(/\/+$/, "");
-  const serviceKey = process.env.SUPABASE_ARCHIVE_SERVICE_ROLE_KEY || "";
-  if (!endpoint || !serviceKey) return;
-  let parsed;
+  let config;
   try {
-    parsed = new URL(endpoint);
-  } catch {
-    console.error("Archive sync disabled: SUPABASE_ARCHIVE_URL is invalid.");
-    return;
-  }
-  if (parsed.protocol !== "https:" && parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1") {
-    console.error("Archive sync disabled: Supabase archive URL must use HTTPS.");
+    config = getArchiveSyncConfiguration();
+  } catch (error) {
+    console.error(`Archive sync disabled: ${error.message}`);
     return;
   }
   const pending = db.prepare(`
@@ -1216,11 +1478,28 @@ async function publishPendingArchives() {
   `).all();
   for (const archive of pending) {
     try {
-      const response = await fetch(`${endpoint}/rest/v1/stock_opname_archives?on_conflict=id`, {
+      const session = JSON.parse(archive.payload);
+      for (const workbook of session.workbooks || []) {
+        const localPath = safeFilePath("stock-opname-workbooks", workbook.storagePath);
+        const fileRow = db.prepare("SELECT content_type FROM stored_files WHERE bucket = ? AND object_path = ?")
+          .get("stock-opname-workbooks", workbook.storagePath);
+        if (!fileRow || !fs.existsSync(localPath)) throw new Error(`workbook ${workbook.storagePath} is missing locally`);
+        const contents = fs.readFileSync(localPath);
+        if (contents.length > MAX_FILE_BYTES) throw new Error(`workbook ${workbook.storagePath} exceeds the file size limit`);
+        const uploadedFile = await requestSupabaseArchive(config, supabaseStorageObjectPath("stock-opname-archives", workbook.storagePath), {
+          method: "POST",
+          headers: {
+            "Content-Type": fileRow.content_type || workbook.contentType || "application/octet-stream",
+            "x-upsert": "true"
+          },
+          body: contents,
+          signal: AbortSignal.timeout(20_000)
+        });
+        await uploadedFile.body?.cancel();
+      }
+      const uploadedArchive = await requestSupabaseArchive(config, "/rest/v1/stock_opname_archives?on_conflict=id", {
         method: "POST",
         headers: {
-          apikey: serviceKey,
-          Authorization: `Bearer ${serviceKey}`,
           "Content-Type": "application/json",
           Prefer: "resolution=merge-duplicates,return=minimal"
         },
@@ -1228,11 +1507,10 @@ async function publishPendingArchives() {
           id: archive.archive_id,
           workspace_name: archive.workspace_name,
           finished_at: archive.finished_at,
-          payload: JSON.parse(archive.payload)
-        }]),
-        signal: AbortSignal.timeout(10_000)
+          payload: session
+        }])
       });
-      if (!response.ok) throw new Error(`archive API returned HTTP ${response.status}`);
+      await uploadedArchive.body?.cancel();
       db.prepare("UPDATE archive_outbox SET status = 'synced', attempts = attempts + 1, last_error = NULL, updated_at = ? WHERE archive_id = ?")
         .run(isoNow(), archive.archive_id);
     } catch (error) {
@@ -1390,4 +1668,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { createUser, db, startServer };
+module.exports = { createUser, db, publishPendingArchives, startServer };

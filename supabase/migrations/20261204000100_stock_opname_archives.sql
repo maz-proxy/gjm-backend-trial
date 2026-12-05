@@ -12,3 +12,9 @@ create index if not exists stock_opname_archives_finished_at_idx
 alter table public.stock_opname_archives enable row level security;
 revoke all on public.stock_opname_archives from public, anon, authenticated;
 grant all on public.stock_opname_archives to service_role;
+
+insert into storage.buckets (id, name, public, file_size_limit)
+values ('stock-opname-archives', 'stock-opname-archives', false, 52428800)
+on conflict (id) do update
+set public = false,
+    file_size_limit = excluded.file_size_limit;
