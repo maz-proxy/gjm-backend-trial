@@ -1,0 +1,31 @@
+﻿# Environment variables and secrets
+.env
+.env.*
+!.env.example
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+local-backend-certs/
+android/app/src/main/res/xml-v24/network_security_config.xml
+
+# Supabase temporary files
+supabase/.temp/
+
+# VS Code local settings
+.vscode/
+
+# Workspace settings
+*.code-workspace
+
+# Android wrapper build output
+node_modules/
+www/
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/app/src/main/res/drawable-nodpi/stock_opname_icon.png
+*.jks
+*.keystore
+key.properties
